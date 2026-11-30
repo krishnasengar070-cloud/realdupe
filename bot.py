@@ -5,6 +5,9 @@ import time
 import re
 import subprocess
 import shutil
+from http.cookiejar import MozillaCookieJar
+from tempfile import TemporaryDirectory
+from pathlib import Path
 import sqlite3
 import json
 import asyncio
@@ -39,19 +42,20 @@ if not BOT_TOKEN:
 # ====================== CONFIG ======================
 ADMIN_USERNAME = "pvnuo"
 DAILY_FREE_LIMIT = 5
-DATA_DIR = os.getenv("DATA_DIR", ".")
+DATA_DIR = os.getenv("DATA_DIR") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "."
 DB_FILE = os.path.join(DATA_DIR, "bot_data.db")
 LIFETIME_FREE_FILE = os.path.join(DATA_DIR, "lifetime_free.json")
 
 CHANNEL_ID = -1004344831643
 
-HARDCODED_LIFETIME_FREE = [
+INITIAL_LIFETIME_FREE = [
     1191965805,  # @eattie
     1648712789,  # @NotAyte
     5375098801,  # @dvenfr
     5661927689,  # @Dhruv_Parmar4863
     6239058533,  # @guykatri
     6758059603,  # @uqvie
+    7363908717,  # @tgekaiva
     7568357675,  # @timhinh
     7592440493,  # @Xzen80
     7702852287,  # @thetronerr
@@ -60,9 +64,11 @@ HARDCODED_LIFETIME_FREE = [
     7954041518,  # @floxiol
     8039553042,  # @Mujutg
     8120598671,  # @therealr1cky
+    8177017492,  # @oye_yashasvi
     8204082531,  # @novasalot
     8515030771,  # @ONlySolo0017
-    8675984996,  # @yapflx
+    8675984996,  # @coughdropn
+    8726531459,  # @kysfrr
     8933599082,  # @gghtfda
 ]
 # ====================================================
@@ -116,22 +122,6 @@ def save_lifetime_free_json(user_ids: list):
     except Exception as e:
         print(f"lifetime_free.json save error: {e}", flush=True)
 
-def sync_lifetime_free_from_json():
-    ids = load_lifetime_free_json()
-    for uid in HARDCODED_LIFETIME_FREE:
-        if uid not in ids:
-            ids.append(uid)
-    if not ids:
-        return
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    for uid in ids:
-        c.execute("INSERT OR IGNORE INTO lifetime_free (user_id) VALUES (?)", (uid,))
-    conn.commit()
-    conn.close()
-    save_lifetime_free_json(ids)
-    print(f"Restored {len(ids)} lifetime free users from JSON + Hardcoded", flush=True)
-
 # ------------------------------------------------------
 # Database
 # ------------------------------------------------------
@@ -171,9 +161,14 @@ def init_db():
         )
     """)
     c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('global_free', '0')")
+    # Import legacy grants and the supplied roster once, in the same transaction.
+    c.execute("INSERT OR IGNORE INTO settings VALUES ('lifetime_roster_v1', '1')")
+    if c.rowcount:
+        ids = set(load_lifetime_free_json()).union(INITIAL_LIFETIME_FREE)
+        c.executemany("INSERT OR IGNORE INTO lifetime_free VALUES (?)", ((uid,) for uid in ids))
     conn.commit()
     conn.close()
-    sync_lifetime_free_from_json()
+    save_lifetime_free_json(get_lifetime_free_list())
 
 def is_global_free() -> bool:
     conn = sqlite3.connect(DB_FILE)
@@ -192,8 +187,6 @@ def set_global_free(enabled: bool):
     conn.close()
 
 def is_lifetime_free(user_id: int) -> bool:
-    if user_id in HARDCODED_LIFETIME_FREE:
-        return True
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("SELECT 1 FROM lifetime_free WHERE user_id = ?", (user_id,))
@@ -207,10 +200,7 @@ def add_lifetime_free(user_id: int):
     c.execute("INSERT OR IGNORE INTO lifetime_free (user_id) VALUES (?)", (user_id,))
     conn.commit()
     conn.close()
-    ids = load_lifetime_free_json()
-    if user_id not in ids:
-        ids.append(user_id)
-        save_lifetime_free_json(ids)
+    save_lifetime_free_json(get_lifetime_free_list())
 
 def remove_lifetime_free(user_id: int):
     conn = sqlite3.connect(DB_FILE)
@@ -218,9 +208,7 @@ def remove_lifetime_free(user_id: int):
     c.execute("DELETE FROM lifetime_free WHERE user_id = ?", (user_id,))
     conn.commit()
     conn.close()
-    ids = load_lifetime_free_json()
-    ids = [x for x in ids if x != user_id]
-    save_lifetime_free_json(ids)
+    save_lifetime_free_json(get_lifetime_free_list())
 
 def get_lifetime_free_list() -> list:
     conn = sqlite3.connect(DB_FILE)
@@ -761,12 +749,13 @@ async def freeuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if target.isdigit():
             target_id = int(target)
-            chat = await context.bot.get_chat(target_id)
+            target_label = str(target_id)
         else:
             chat = await context.bot.get_chat(f"@{target}")
             target_id = chat.id
+            target_label = f"@{chat.username}" if chat.username else str(target_id)
         add_lifetime_free(target_id)
-        await update.message.reply_text(f"✅ @{chat.username or target_id} now has lifetime unlimited access (saved permanently).")
+        await update.message.reply_text(f"✅ {target_label} now has lifetime unlimited access (saved permanently).")
         try:
             await context.bot.send_message(
                 chat_id=target_id,
@@ -799,12 +788,13 @@ async def removefree(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if target.isdigit():
             target_id = int(target)
-            chat = await context.bot.get_chat(target_id)
+            target_label = str(target_id)
         else:
             chat = await context.bot.get_chat(f"@{target}")
             target_id = chat.id
+            target_label = f"@{chat.username}" if chat.username else str(target_id)
         remove_lifetime_free(target_id)
-        await update.message.reply_text(f"✅ Removed lifetime free from @{chat.username or target_id}")
+        await update.message.reply_text(f"✅ Removed lifetime free from {target_label}")
         try:
             await context.bot.send_message(
                 chat_id=target_id,
@@ -1319,41 +1309,31 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------------------------------------
 # Instagram Download
 # ------------------------------------------------------
+def instagram_cookie_file(private_dir):
+    """Use a per-download copy because downloaders may rewrite their cookie jar."""
+    dest = Path(private_dir) / "cookies.txt"
+    secret = os.getenv("INSTAGRAM_COOKIES")
+    if secret and secret.strip():
+        dest.write_text(secret.strip() + "\n", encoding="utf-8")
+        return str(dest)
+    for root in (Path.cwd(), Path(DATA_DIR), Path(__file__).resolve().parent, Path("/app"), Path("/workspace")):
+        for name in ("cookies/cookies.txt", "cookies.txt", "instagram_cookies.txt", "cookies"):
+            candidate = root / name
+            if candidate.is_file() and candidate.stat().st_size:
+                shutil.copyfile(candidate, dest)
+                return str(dest)
+    return None
+
+
 def download_instagram(url: str, unique_id: str):
-    """Multi-fallback Instagram downloader with cookies support"""
+    with TemporaryDirectory() as private_dir:
+        return _download_instagram(url, unique_id, instagram_cookie_file(private_dir))
+
+
+def _download_instagram(url, unique_id, cookiefile):
     paths = []
     folder = f"temp_{unique_id}"
     os.makedirs(folder, exist_ok=True)
-
-    # look for cookies file (put cookies.txt next to bot.py)
-    cookie_candidates = [
-        "cookies.txt",
-        "cookies",
-        "instagram_cookies.txt",
-        os.path.join(DATA_DIR, "cookies.txt"),
-        os.path.join(DATA_DIR, "cookies"),
-        os.path.join(DATA_DIR, "instagram_cookies.txt"),
-        os.path.join(os.getcwd(), "cookies.txt"),
-        os.path.join(os.getcwd(), "cookies"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies"),
-        "/app/cookies.txt",
-        "/app/cookies",
-        "/workspace/cookies.txt",
-        "/workspace/cookies",
-    ]
-    cookiefile = None
-    print(f"[IG] cwd={os.getcwd()} files={os.listdir('.')[:30]}", flush=True)
-    for c in cookie_candidates:
-        try:
-            if os.path.exists(c) and os.path.getsize(c) > 50:
-                cookiefile = c
-                print(f"[IG] using cookies: {c}", flush=True)
-                break
-        except Exception:
-            pass
-    if not cookiefile:
-        print("[IG] NO cookies.txt found in any path", flush=True)
 
     common_headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
@@ -1447,9 +1427,14 @@ def download_instagram(url: str, unique_id: str):
         )
         if cookiefile:
             try:
-                L.load_session_from_file("instagram", cookiefile)
-            except Exception:
-                pass
+                jar = MozillaCookieJar(cookiefile)
+                jar.load(ignore_discard=True)
+                cookies = {c.name: c.value for c in jar if
+                           c.domain.lstrip(".") == "instagram.com" or c.domain.endswith(".instagram.com")}
+                if cookies.get("sessionid") and cookies.get("csrftoken"):
+                    L.load_session("instagram", cookies)
+            except (OSError, ValueError):
+                print("[IG] Could not read Instagram cookie file for Instaloader.", flush=True)
         shortcode = None
         if "/p/" in url:
             shortcode = url.split("/p/")[1].split("/")[0].split("?")[0]
@@ -1890,7 +1875,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         unique_id = str(int(time.time() * 1000))
         paths = []
         try:
-            paths = download_instagram(clean_url, unique_id)
+            paths = await asyncio.to_thread(download_instagram, clean_url, unique_id)
             if not paths:
                 ydl_opts = {
                     "outtmpl": f"ig_{unique_id}.%(ext)s",
@@ -2015,21 +2000,6 @@ def main():
     except Exception as e:
         print(f"UpdateType.CHANNEL_POST not available: {e}", flush=True)
 
-    async def channel_post_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        post = update.channel_post
-        if not post:
-            return
-        if post.chat.id != CHANNEL_ID:
-            return
-        if post.photo or (post.document and post.document.mime_type and "image" in (post.document.mime_type or "")):
-            await handle_image(update, context)
-        elif post.video or (post.document and post.document.mime_type and "video" in (post.document.mime_type or "")):
-            await handle_video(update, context)
-        elif post.text:
-            await handle_text(update, context)
-
-    app.add_handler(TypeHandler(Update, channel_post_router), group=1)
-
     async def raw_update_logger(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kind = "channel_post" if update.channel_post else (
             "message" if update.message else (
@@ -2042,7 +2012,7 @@ def main():
 
     print("Bot started successfully...", flush=True)
     print(f"Channel mode active for ID: {CHANNEL_ID}", flush=True)
-    print(f"Hardcoded lifetime free: {HARDCODED_LIFETIME_FREE}", flush=True)
+    print(f"Lifetime free users: {len(get_lifetime_free_list())}", flush=True)
     app.run_polling(
         drop_pending_updates=True,
         allowed_updates=["message", "channel_post", "edited_channel_post"]
